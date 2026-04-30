@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# ╔══════════════════════════════════════════════════════════════════╗
+# ║   Bridge CLI - Claude 集成统一入口                               ║
+# ║   让 Claude 通过简单的命令与工控机交互                             ║
+# ╚══════════════════════════════════════════════════════════════════╝
+#
+# 用法:
+#   bridge ssh exec <host> "<command>"   — SSH 执行命令
+#   bridge ssh diagnose <host>           — SSH 全套诊断
+#   bridge ssh collect <host>            — SSH 收集日志
+#   bridge relay start                   — 启动 Relay Server
+#   bridge relay stop                    — 停止 Relay Server
+#   bridge relay status                  — Relay Server 状态
+#   bridge relay call <endpoint> <data>  — 调用 Relay API
+#   bridge agent wait <agent_id> <cmd>   — 等 Agent 执行命令
+#   bridge parse <json_file>             — 解析诊断结果
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RELAY_PID_FILE="/tmp/bridge-relay-server.pid"
+RELAY_PORT="${RELAY_PORT:-9191}"
+RELAY_URL="http://127.0.0.1:${RELAY_PORT}"
+
+# ── 颜色 ──────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+    C_RESET='\033[0m'
+    C_BOLD='\033[1m'
+    C_GREEN='\033[32m'
+    C_YELLOW='\033[33m'
+    C_RED='\033[31m'
+    C_CYAN='\033[36m'
+else
+    C_RESET='' C_BOLD='' C_GREEN='' C_YELLOW='' C_RED='' C_CYAN=''
+fi
+
+# ── SSH 操作 ──────────────────────────────────────────────
+
+cmd_ssh_exec() {
+    local host="${1:?缺少 host}"; shift
+    local command="${1:?缺少 command}"; shift
+    local user="${1:-root}"
+    local port="${2:-22}"
+    local key="${3:-}"
+
+    local key_arg=""
+    [[ -n "$key" ]] && key_arg="-k $key"
+
+    bash "${SCRIPT_DIR}/ssh_bridge.sh" exec "$host" "$command" "$user" "$port" $key_arg
+}
+
+cmd_ssh_diagnose() {
+    local host="${1:?缺少 host}"; shift
+    local user="${1:-root}"
+    local port="${2:-22}"
+    local key="${3:-}"
+
+    local key_arg=""
+    [[ -n "$key" ]] && key_arg="-k $key"
+
+    bash "${SCRIPT_DIR}/ssh_bridge.sh" diagnose "$host" "$user" "$port" $key_arg
+}
+
+cmd_ssh_collect() {
+    local host="${1:?缺少 host}"; shift
+    local dir="${1:-./logs-${host}}"; shift
+    local user="${1:-root}"
+    local port="${2:-22}"
+    local key="${3:-}"
+
+    local key_arg=""
+    [[ -n "$key" ]] && key_arg="-k $key"
+
+    bash "${SCRIPT_DIR}/ssh_bridge.sh" collect "$host" "$dir" "$user" "$port" $key_arg
+}
+
+cmd_ssh_test() {
+    local host="${1:?缺少 host}"; shift
+    local user="${1:-root}"
+    local port="${2:-22}"
+    local key="${3:-}"
+
+    local key_arg=""
+    [[ -n "$key" ]] && key_arg="-k $key"
+
+    bash "${SCRIPT_DIR}/ssh_bridge.sh" test "$host" "$user" "$port" $key_arg
+}
+
+# ── Relay Server 管理 ─────────────────────────────────────
+
+cmd_relay_start() {
+    local port="${1:-${RELAY_PORT}}"
+
+    if [[ -f "$RELAY_PID_FILE" ]]; then
+        local pid
+        pid=$(cat "$RELAY_PID_FILE")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo -e "${C_YELLOW}Relay Server 已在运行 (PID: $pid)${C_RESET}"
+            return 0
+        fi
+    fi
+
+    echo -e "${C_CYAN}启动 Relay Server (端口: $port)...${C_RESET}"
+    python3 "${SCRIPT_DIR}/relay_server.py" --port "$port" &
+    local pid=$!
+    echo "$pid" > "$RELAY_PID_FILE"
+    sleep 1
+
+    if kill -0 "$pid" 2>/dev/null; then
+        echo -e "${C_GREEN}Relay Server 已启动 (PID: $pid, 端口: $port)${C_RESET}"
+        echo "  地址: $RELAY_URL"
+    else
+        echo -e "${C_RED}Relay Server 启动失败${C_RESET}"
+        rm -f "$RELAY_PID_FILE"
+        return 1
+    fi
+}
+
+cmd_relay_stop() {
+    if [[ -f "$RELAY_PID_FILE" ]]; then
+        local pid
+        pid=$(cat "$RELAY_PID_FILE")
+        if kill "$pid" 2>/dev/null; then
+            echo -e "${C_GREEN}Relay Server 已停止 (PID: $pid)${C_RESET}"
+        fi
+        rm -f "$RELAY_PID_FILE"
+    else
+        # 尝试通过端口查找
+        local pid
+        pid=$(lsof -ti:"${RELAY_PORT}" 2>/dev/null || true)
+        if [[ -n "$pid" ]]; then
+            kill "$pid" 2>/dev/null
+            echo -e "${C_GREEN}Relay Server 已停止 (PID: $pid)${C_RESET}"
+        else
+            echo -e "${C_YELLOW}Relay Server 未运行${C_RESET}"
+        fi
+    fi
+}
+
+cmd_relay_status() {
+    if [[ -f "$RELAY_PID_FILE" ]]; then
+        local pid
+        pid=$(cat "$RELAY_PID_FILE")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo -e "${C_GREEN}Relay Server 运行中 (PID: $pid, 端口: $RELAY_PORT)${C_RESET}"
+            return 0
+        fi
+    fi
+
+    # 尝试端口检测
+    if curl -s "${RELAY_URL}/api/health" >/dev/null 2>&1; then
+        echo -e "${C_GREEN}Relay Server 运行中 (端口: $RELAY_PORT)${C_RESET}"
+        curl -s "${RELAY_URL}/api/health" | python3 -m json.tool 2>/dev/null || true
+        return 0
+    fi
+
+    echo -e "${C_RED}Relay Server 未运行${C_RESET}"
+    return 1
+}
+
+# ── Relay API 调用 ────────────────────────────────────────
+
+cmd_relay_call() {
+    local endpoint="${1:?缺少 endpoint}"; shift
+    local data="${1:-}"
+
+    if [[ -n "$data" ]]; then
+        curl -s -X POST "${RELAY_URL}${endpoint}" \
+            -H "Content-Type: application/json" \
+            -d "$data" | python3 -m json.tool 2>/dev/null || cat
+    else
+        curl -s "${RELAY_URL}${endpoint}" | python3 -m json.tool 2>/dev/null || cat
+    fi
+}
+
+cmd_relay_ssh_exec() {
+    local host="${1:?缺少 host}"; shift
+    local command="${1:?缺少 command}"; shift
+    local user="${1:-root}"
+    local port="${2:-22}"
+
+    local data
+    data=$(python3 -c "
+import json
+print(json.dumps({
+    'host': '$host',
+    'command': '''$command''',
+    'username': '$user',
+    'port': $port
+}))
+")
+    cmd_relay_call "/api/ssh/exec" "$data"
+}
+
+cmd_relay_ssh_diagnose() {
+    local host="${1:?缺少 host}"; shift
+    local user="${1:-root}"
+    local port="${2:-22}"
+
+    local data
+    data="{\"host\": \"$host\", \"username\": \"$user\", \"port\": $port}"
+    cmd_relay_call "/api/ssh/diagnose" "$data"
+}
+
+# ── Agent 操作 ────────────────────────────────────────────
+
+cmd_agent_wait() {
+    local agent_id="${1:?缺少 agent_id}"; shift
+    local command="${1:?缺少 command}"; shift
+    local timeout="${1:-30}"
+
+    local data
+    data=$(python3 -c "
+import json
+print(json.dumps({
+    'command': '''$command''',
+    'timeout': $timeout
+}))
+")
+    cmd_relay_call "/api/agent/${agent_id}/exec" "$data"
+}
+
+cmd_agent_list() {
+    cmd_relay_call "/api/sessions"
+}
+
+# ── 诊断结果解析 ──────────────────────────────────────────
+
+cmd_parse() {
+    local input="${1:?缺少输入文件或内容}"
+
+    if [[ -f "$input" ]]; then
+        cat "$input"
+    else
+        echo "$input"
+    fi | python3 -c "
+import sys, json
+
+# 尝试解析 JSON
+text = sys.stdin.read().strip()
+try:
+    data = json.loads(text)
+    # 如果是诊断结果
+    if 'hostname' in data:
+        print(f'主机: {data.get(\"hostname\", \"?\")}')
+        print(f'系统: {data.get(\"os_detected\", \"?\")}')
+        print()
+        for k, v in data.items():
+            if isinstance(v, str) and len(v) > 0:
+                print(f'--- {k} ---')
+                # 截断长输出
+                lines = v.split('\n')
+                for line in lines[:20]:
+                    print(f'  {line}')
+                if len(lines) > 20:
+                    print(f'  ... (共 {len(lines)} 行)')
+                print()
+    else:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+except json.JSONDecodeError:
+    print(text)
+"
+}
+
+# ── 帮助 ──────────────────────────────────────────────────
+
+cmd_help() {
+    cat << EOF
+Bridge CLI - 工控机运维桥接工具
+
+用法: bridge <子命令> [参数...]
+
+SSH 直连 (零安装):
+  bridge ssh exec <host> "<cmd>" [user] [port] [key]   执行命令
+  bridge ssh diagnose <host> [user] [port] [key]       全套诊断
+  bridge ssh collect <host> [dir] [user] [port] [key]  收集日志
+  bridge ssh test <host> [user] [port] [key]           测试连接
+
+Relay Server (需要先启动):
+  bridge relay start [port]                            启动服务器
+  bridge relay stop                                   停止服务器
+  bridge relay status                                  查看状态
+  bridge relay ssh-exec <host> "<cmd>" [user] [port]   通过API执行SSH命令
+  bridge relay ssh-diag <host> [user] [port]           通过API执行SSH诊断
+  bridge relay list-sessions                           列出活跃会话
+
+Agent 模式 (工控机已运行 relay_agent.py):
+  bridge agent wait <id> "<cmd>" [timeout]             等待Agent执行命令
+  bridge agent list                                   列出已注册的Agent
+
+工具:
+  bridge parse <诊断输出>                               格式化诊断结果
+
+环境变量:
+  RELAY_PORT     Relay Server 端口 (默认: 9191)
+
+快速上手:
+  1. 零安装 SSH:   bridge ssh diagnose 192.168.1.100
+  2. Relay 方式:   bridge relay start
+                    bridge relay ssh-diag 192.168.1.100
+  3. Agent 方式:    # 在工控机上: python3 relay_agent.py --connect http://你的IP:9191
+                    bridge agent wait <agent_id> "free -h"
+EOF
+}
+
+# ── 主入口 ─────────────────────────────────────────────────
+
+main() {
+    local cmd="${1:-help}"
+    shift 2>/dev/null || true
+
+    case "$cmd" in
+        # SSH 操作
+        ssh)
+            local sub="${1:-}"; shift 2>/dev/null || true
+            case "$sub" in
+                exec)       cmd_ssh_exec "$@" ;;
+                diagnose)   cmd_ssh_diagnose "$@" ;;
+                collect)    cmd_ssh_collect "$@" ;;
+                test)       cmd_ssh_test "$@" ;;
+                *)          echo "未知: bridge ssh $sub"; cmd_help; return 1 ;;
+            esac
+            ;;
+        # Relay 管理
+        relay)
+            local sub="${1:-}"; shift 2>/dev/null || true
+            case "$sub" in
+                start)      cmd_relay_start "$@" ;;
+                stop)       cmd_relay_stop ;;
+                status)     cmd_relay_status ;;
+                ssh-exec)   cmd_relay_ssh_exec "$@" ;;
+                ssh-diag)   cmd_relay_ssh_diagnose "$@" ;;
+                list-sessions) cmd_relay_call "/api/sessions" ;;
+                call)       cmd_relay_call "$@" ;;
+                *)          echo "未知: bridge relay $sub"; cmd_help; return 1 ;;
+            esac
+            ;;
+        # Agent 操作
+        agent)
+            local sub="${1:-}"; shift 2>/dev/null || true
+            case "$sub" in
+                wait)       cmd_agent_wait "$@" ;;
+                list)       cmd_agent_list ;;
+                *)          echo "未知: bridge agent $sub"; cmd_help; return 1 ;;
+            esac
+            ;;
+        # 工具
+        parse)      cmd_parse "$@" ;;
+        # 帮助
+        help|--help|-h) cmd_help ;;
+        *)
+            echo -e "${C_RED}未知命令: $cmd${C_RESET}"
+            cmd_help
+            return 1
+            ;;
+    esac
+}
+
+main "$@"
